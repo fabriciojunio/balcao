@@ -21,6 +21,10 @@ import type {
   RepositorioEstoque,
   RepositorioLeads,
   RepositorioMetricas,
+  RepositorioPoliticas,
+  RepositorioRetomadas,
+  RepositorioTitular,
+  PoliticaPublicada,
   RepositorioPropostas,
   RepositorioTabelaTroca,
   RepositorioUsuarios,
@@ -52,6 +56,9 @@ export interface EstadoMemoria {
   leads: Array<{ id: string; conversaId: string; interesse: string; nome?: string; aceitaContato: boolean }>;
   auditoria: Array<{ tipo: string; detalhe: Record<string, unknown>; criadoEm: Date; conversaId?: string }>;
   enviados: EnvioRegistrado[];
+  politicas: PoliticaPublicada[];
+  consentimentos: Set<string>;
+  retomadas: Map<string, { total: number; em: Date }>;
 }
 
 export interface OpcoesMemoria {
@@ -65,6 +72,8 @@ export interface OpcoesMemoria {
 
 let sequencia = 0;
 const id = (prefixo: string): string => `${prefixo}-${(++sequencia).toString(36)}`;
+
+const chaveDoModelo = (modelo: string): string => normalizarChave(modelo).replaceAll("_", " ");
 
 function combina(texto: string, termo: string): boolean {
   const alvo = semAcento(texto).toLowerCase();
@@ -87,6 +96,9 @@ export interface AdaptadoresMemoria {
   readonly auditoria: RepositorioAuditoria;
   readonly usuarios: RepositorioUsuarios;
   readonly metricas: RepositorioMetricas;
+  readonly politicas: RepositorioPoliticas;
+  readonly retomadas: RepositorioRetomadas;
+  readonly titular: RepositorioTitular;
   readonly canal: Canal;
 }
 
@@ -97,7 +109,7 @@ export function criarAdaptadoresMemoria(opcoes: OpcoesMemoria): AdaptadoresMemor
     produtos: [...(opcoes.produtos ?? [])],
     tabelaTroca: new Map(
       Object.entries(opcoes.tabelaTroca ?? {}).map(([modelo, valorBase]) => [
-        normalizarChave(modelo).replaceAll("_", " "),
+        chaveDoModelo(modelo),
         { modelo, valorBase },
       ]),
     ),
@@ -111,6 +123,9 @@ export function criarAdaptadoresMemoria(opcoes: OpcoesMemoria): AdaptadoresMemor
     leads: [],
     auditoria: [],
     enviados: [],
+    politicas: [],
+    consentimentos: new Set(),
+    retomadas: new Map(),
   };
 
   const reservasAtivas = (produtoId: string): number =>
@@ -144,6 +159,17 @@ export function criarAdaptadoresMemoria(opcoes: OpcoesMemoria): AdaptadoresMemor
       void conversaId;
       return ok(reserva);
     },
+
+    async listar(limite) {
+      return estado.produtos.slice(0, limite);
+    },
+
+    async ajustar(produtoId, dados) {
+      const indice = estado.produtos.findIndex((p) => p.id === produtoId);
+      if (indice < 0) return false;
+      estado.produtos[indice] = { ...estado.produtos[indice]!, ...dados, sincronizadoEm: relogio.agora() };
+      return true;
+    },
   };
 
   const tabelaTroca: RepositorioTabelaTroca = {
@@ -152,6 +178,18 @@ export function criarAdaptadoresMemoria(opcoes: OpcoesMemoria): AdaptadoresMemor
         if (modeloCombina(modeloDeclarado, linha.modelo)) return linha;
       }
       return null;
+    },
+
+    async listar() {
+      return [...estado.tabelaTroca.values()].sort((a, b) => a.modelo.localeCompare(b.modelo));
+    },
+
+    async salvar(modelo, valorBase) {
+      estado.tabelaTroca.set(chaveDoModelo(modelo), { modelo, valorBase });
+    },
+
+    async desativar(modelo) {
+      estado.tabelaTroca.delete(chaveDoModelo(modelo));
     },
   };
 
@@ -259,7 +297,7 @@ export function criarAdaptadoresMemoria(opcoes: OpcoesMemoria): AdaptadoresMemor
 
     async aprovar(propostaId, usuarioId) {
       const atual = estado.propostas.get(propostaId);
-      if (atual === undefined) throw new Error(`Proposta ${propostaId} não existe.`);
+      if (atual?.situacao !== "aguardando_aprovacao") return null;
       const nova: PropostaRegistro = { ...atual, situacao: "enviada" };
       estado.propostas.set(propostaId, nova);
       void usuarioId;
@@ -277,6 +315,8 @@ export function criarAdaptadoresMemoria(opcoes: OpcoesMemoria): AdaptadoresMemor
     async registrar(dados) {
       const registro = { id: id("lead"), ...dados };
       estado.leads.push(registro);
+      if (dados.aceitaContato) estado.consentimentos.add(dados.conversaId);
+      else estado.consentimentos.delete(dados.conversaId);
       return { id: registro.id };
     },
   };
@@ -328,6 +368,7 @@ export function criarAdaptadoresMemoria(opcoes: OpcoesMemoria): AdaptadoresMemor
         motivos: escalonamentos.map((e) => e.motivo),
         bloqueiosAuditor: estado.auditoria.filter((a) => a.tipo === "bloqueio_auditor" && a.criadoEm >= desde).length,
         propostas: [...estado.propostas.values()].length,
+        falhasDeEnvio: estado.auditoria.filter((a) => a.tipo === "falha_no_envio" && a.criadoEm >= desde).length,
         esperasSegundos: escalonamentos
           .filter((e) => e.assumidoEm !== undefined)
           .map((e) => Math.round((e.assumidoEm!.getTime() - e.criadoEm.getTime()) / 1000)),
@@ -342,6 +383,102 @@ export function criarAdaptadoresMemoria(opcoes: OpcoesMemoria): AdaptadoresMemor
     },
   };
 
+  const politicas: RepositorioPoliticas = {
+    async vigente() {
+      return estado.politicas.at(-1) ?? null;
+    },
+    async publicar(conteudo) {
+      const publicada = { id: id("pol"), versao: estado.politicas.length + 1, conteudo };
+      estado.politicas.push(publicada);
+      return publicada;
+    },
+  };
+
+  const retomadas: RepositorioRetomadas = {
+    async paradas(antesDe, maximoRetomadas, limite) {
+      return [...estado.conversas.values()]
+        .map((c) => ({
+          conversaId: c.id,
+          telefone: c.telefone,
+          ...(c.nomeContato === undefined ? {} : { nome: c.nomeContato }),
+          estado: c.estado,
+          aceitaContato: estado.consentimentos.has(c.id),
+          retomadas: estado.retomadas.get(c.id)?.total ?? 0,
+          retomadaEm: estado.retomadas.get(c.id)?.em ?? null,
+          ultimaMensagemEm: c.ultimaMensagemEm,
+        }))
+        .filter((c) => c.ultimaMensagemEm <= antesDe && c.retomadas < maximoRetomadas)
+        .slice(0, limite);
+    },
+    async registrar(conversaId, texto) {
+      const total = (estado.retomadas.get(conversaId)?.total ?? 0) + 1;
+      estado.retomadas.set(conversaId, { total, em: relogio.agora() });
+      await conversas.registrarMensagem(conversaId, "saida", texto);
+      await conversas.atualizar(conversaId, { estado: "retomada" });
+    },
+  };
+
+  const doContato = (contatoId: string): ConversaRegistro[] =>
+    [...estado.conversas.values()].filter((c) => c.contatoId === contatoId);
+
+  const apagarConteudo = (lista: readonly ConversaRegistro[]): number => {
+    const ids = new Set(lista.map((c) => c.id));
+    const antes = estado.mensagens.length;
+    estado.mensagens = estado.mensagens.filter((m) => !ids.has(m.conversaId));
+    for (const e of estado.escalonamentos) if (ids.has(e.conversaId)) e.resumo = "(removido)";
+    for (const c of lista) estado.conversas.set(c.id, { ...c, memoria: {}, estado: "encerrada" });
+    return antes - estado.mensagens.length;
+  };
+
+  const esconderContato = (contatoId: string): void => {
+    for (const { nomeContato, ...resto } of doContato(contatoId)) {
+      void nomeContato;
+      estado.conversas.set(resto.id, { ...resto, telefone: `anonimizado-${contatoId}` });
+      estado.consentimentos.delete(resto.id);
+    }
+  };
+
+  const titular: RepositorioTitular = {
+    async exportar(contatoId) {
+      const lista = doContato(contatoId);
+      if (lista.length === 0) return null;
+      const ids = new Set(lista.map((c) => c.id));
+      return {
+        contato: { telefone: lista[0]!.telefone, nome: lista[0]!.nomeContato ?? null },
+        conversas: lista.map((c) => ({
+          ...c,
+          mensagens: estado.mensagens.filter((m) => m.conversaId === c.id),
+        })),
+        propostas: [...estado.propostas.values()].filter((p) => ids.has(p.conversaId)),
+      };
+    },
+    async corrigirNome(contatoId, nome) {
+      const lista = doContato(contatoId);
+      for (const c of lista) estado.conversas.set(c.id, { ...c, nomeContato: nome });
+      return lista.length > 0;
+    },
+    async anonimizar(contatoId) {
+      const lista = doContato(contatoId);
+      if (lista.length === 0) return false;
+      apagarConteudo(lista);
+      esconderContato(contatoId);
+      return true;
+    },
+    async expurgar(corte, { simular }) {
+      const vencidas = [...estado.conversas.values()].filter((c) => c.ultimaMensagemEm < corte);
+      const contatos = [...new Set(vencidas.map((c) => c.contatoId))].filter((contatoId) =>
+        doContato(contatoId).every((c) => c.ultimaMensagemEm < corte),
+      );
+      const ids = new Set(vencidas.map((c) => c.id));
+      const mensagens = estado.mensagens.filter((m) => ids.has(m.conversaId)).length;
+      if (!simular) {
+        apagarConteudo(vencidas);
+        contatos.forEach(esconderContato);
+      }
+      return { conversas: vencidas.length, mensagens, contatos: contatos.length };
+    },
+  };
+
   const canal: Canal = {
     nome: "memoria",
 
@@ -352,6 +489,11 @@ export function criarAdaptadoresMemoria(opcoes: OpcoesMemoria): AdaptadoresMemor
 
     async enviarImagem(telefone, urlOuId, legenda) {
       estado.enviados.push({ telefone, texto: legenda, em: relogio.agora(), imagem: urlOuId });
+      return ok({ idExterno: id("out") });
+    },
+
+    async enviarModelo(telefone, modelo) {
+      estado.enviados.push({ telefone, texto: `[${modelo.nome}] ${modelo.parametros.join(", ")}`, em: relogio.agora() });
       return ok({ idExterno: id("out") });
     },
 
@@ -375,6 +517,9 @@ export function criarAdaptadoresMemoria(opcoes: OpcoesMemoria): AdaptadoresMemor
     auditoria,
     usuarios,
     metricas,
+    politicas,
+    retomadas,
+    titular,
     canal,
   };
 }

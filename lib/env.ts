@@ -27,8 +27,12 @@ const schema = z.object({
   // Interruptor geral. "false" devolve tudo ao atendimento humano.
   AGENTE_ATIVO: z.enum(["true", "false"]).default("true"),
   LOG_NIVEL: z.enum(["debug", "info", "warn", "error"]).default("info"),
-  // Espera antes de responder, para juntar mensagem picotada. Zero nos testes.
-  JANELA_AGRUPAMENTO_MS: z.coerce.number().int().min(0).max(60000).default(8000),
+  // Troca a espera definida em canal.janela_resposta_segundos. Zero nos testes.
+  JANELA_AGRUPAMENTO_MS: z.coerce.number().int().min(0).max(60000).optional(),
+  // Libera GET /metricas para quem apresentar este token. Sem ele, a rota não existe.
+  METRICAS_TOKEN: z.string().min(32, "METRICAS_TOKEN precisa de pelo menos 32 caracteres").optional(),
+  // Expurgo diário e retomada de hora em hora dentro do próprio servidor.
+  ROTINAS_INTERNAS: z.enum(["true", "false"]).default("false"),
 });
 
 export type Env = z.infer<typeof schema>;

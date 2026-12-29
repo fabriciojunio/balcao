@@ -111,14 +111,19 @@ describe("consultar_estoque", () => {
     expect(barato.dados.encontrados).toBe(0);
   });
 
-  it("escala quando o dado do estoque está velho", async () => {
-    const velho: Relogio = { agora: () => new Date("2026-08-03T15:00:00.000Z") };
+  it.each([
+    ["arquivo", "fora_de_escopo"],
+    ["painel", undefined],
+  ] as const)("uma hora depois, com estoque do conector %s, escala: %s", async (conector, esperado) => {
+    const depois: Relogio = { agora: () => new Date("2026-08-03T15:00:00.000Z") };
+    const comConector = { ...deps.config, estoque: { ...deps.config.estoque, conector } };
     const r = await executarFerramenta(
       "consultar_estoque",
       { termo: "iPhone" },
-      { conversa, deps: { ...deps, relogio: velho } },
+      { conversa, deps: { ...deps, relogio: depois, config: comConector } },
     );
-    expect(r.ok && r.value.escalar).toBe("fora_de_escopo");
+    expect(r.ok).toBe(true);
+    expect(r.ok && r.value.escalar).toBe(esperado);
   });
 });
 
@@ -320,8 +325,15 @@ describe("fechamento", () => {
     const segunda = await chamar("agendar_visita", { data: "2026-08-03", periodo: "manha" });
     expect(segunda.valores.data_visita).toContain("de manhã");
 
-    const domingo = await chamar("agendar_visita", { data: "2026-08-02", periodo: "tarde" });
+    const domingo = await chamar("agendar_visita", { data: "2026-08-09", periodo: "tarde" });
     expect(domingo.dados.erro).toBe("loja_fechada_nesse_dia");
+  });
+
+  it("anota a visita na conversa e recusa data que já passou", async () => {
+    const r = await chamar("agendar_visita", { data: "2026-08-04", periodo: "tarde" });
+    expect(r.memoria).toEqual({ visita: "2026-08-04 tarde" });
+    const passada = await chamar("agendar_visita", { data: "2026-07-31", periodo: "tarde" });
+    expect(passada.dados.erro).toBe("data_invalida");
   });
 
   it("repassa o motivo do escalonamento pedido pelo modelo", async () => {

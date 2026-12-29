@@ -45,20 +45,23 @@ Limite operacional: no máximo duas retomadas por lead.
 - Conversas e mensagens: `conformidade.retencao_conversas_dias` (padrão 365 dias).
 - Propostas e trilha de auditoria: 5 anos, por interesse de defesa em eventual questionamento
   sobre o que foi oferecido.
-- Passado o prazo, o expurgo é automático.
+- Passado o prazo, `npm run expurgar` elimina. Ele roda por agendamento ou, com
+  `ROTINAS_INTERNAS=true`, uma vez por dia no próprio servidor.
+- Quem voltou a falar com a loja dentro do prazo continua identificado; só a conversa vencida sai.
 
 ## Direitos do titular
 
 | Direito | Como é atendido |
 | --- | --- |
-| Confirmação e acesso | Exportação das conversas e propostas do titular, pelo painel |
+| Confirmação e acesso | Exportação das conversas e propostas do titular, na tela da conversa |
 | Correção | Edição do cadastro do contato |
 | Eliminação | Anonimização do contato e das mensagens, preservando a proposta sem identificação |
-| Portabilidade | Exportação em formato aberto |
+| Portabilidade | A mesma exportação, em JSON |
 | Revogação de consentimento | Baixa imediata do contato ativo |
 | Oposição | Encerramento do tratamento por legítimo interesse mediante análise |
 
-Prazo de resposta: 15 dias.
+Prazo de resposta: 15 dias. Exportar, corrigir e eliminar são ações do dono ou do gerente, e cada
+uma fica na trilha de auditoria com quem fez.
 
 A eliminação é feita por **anonimização**, não por apagamento cego: o registro contábil da proposta
 permanece, sem qualquer dado que identifique a pessoa.
@@ -73,5 +76,5 @@ permanece, sem qualquer dado que identifique a pessoa.
 ## Incidente
 
 Havendo incidente com risco relevante, a loja é comunicada em até 24 horas para que ela, como
-controladora, comunique a ANPD e os titulares no prazo legal. O runbook de incidente fica em
-`infra/runbooks`.
+controladora, comunique a ANPD e os titulares no prazo legal. O passo a passo está em
+[docs/incidente.md](docs/incidente.md).

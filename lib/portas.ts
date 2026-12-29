@@ -40,6 +40,10 @@ export interface RepositorioEstoque {
   porId(produtoId: string): Promise<ProdutoEmEstoque | null>;
   /** Transacional: duas conversas não podem reservar a última unidade. */
   reservar(produtoId: string, conversaId: string, expiraEm: Date): Promise<Result<Reserva>>;
+  /** Todos os produtos ativos, inclusive os zerados, para o painel. */
+  listar(limite: number): Promise<ProdutoEmEstoque[]>;
+  /** Devolve falso quando o produto não é desta loja. */
+  ajustar(produtoId: string, dados: { quantidade: number; precoTabela: Centavos }): Promise<boolean>;
 }
 
 export interface ModeloTabelado {
@@ -51,6 +55,22 @@ export interface ModeloTabelado {
 export interface RepositorioTabelaTroca {
   /** Devolve null quando a loja não tem esse modelo na tabela. */
   buscar(modeloDeclarado: string): Promise<ModeloTabelado | null>;
+  listar(): Promise<ModeloTabelado[]>;
+  salvar(modelo: string, valorBase: Centavos): Promise<void>;
+  /** Tira da tabela: a loja deixa de comprar o modelo. */
+  desativar(modelo: string): Promise<void>;
+}
+
+export interface PoliticaPublicada {
+  readonly id: string;
+  readonly versao: number;
+  readonly conteudo: unknown;
+}
+
+export interface RepositorioPoliticas {
+  vigente(): Promise<PoliticaPublicada | null>;
+  /** Cria uma versão nova. As anteriores ficam para explicar proposta antiga. */
+  publicar(conteudo: unknown, usuarioId: string): Promise<PoliticaPublicada>;
 }
 
 // ---------------------------------------------------------------------------
@@ -141,12 +161,15 @@ export interface PropostaRegistro {
   readonly validadeAte: Date;
   readonly versaoModelo: string;
   readonly versaoPrompt: string;
+  /** Versão da política publicada que gerou os valores. */
+  readonly politicaId?: string;
 }
 
 export interface RepositorioPropostas {
   criar(dados: Omit<PropostaRegistro, "id">): Promise<PropostaRegistro>;
   porId(propostaId: string): Promise<PropostaRegistro | null>;
-  aprovar(propostaId: string, usuarioId: string): Promise<PropostaRegistro>;
+  /** Devolve null quando a proposta não é desta loja ou não espera aprovação. */
+  aprovar(propostaId: string, usuarioId: string): Promise<PropostaRegistro | null>;
   listarPendentes(limite: number): Promise<PropostaRegistro[]>;
 }
 
@@ -167,6 +190,36 @@ export interface RepositorioLeads {
     nome?: string;
     aceitaContato: boolean;
   }): Promise<{ id: string }>;
+}
+
+export interface ConversaParada {
+  readonly conversaId: string;
+  readonly telefone: string;
+  readonly nome?: string;
+  readonly estado: EstadoConversa;
+  readonly aceitaContato: boolean;
+  readonly retomadas: number;
+  readonly retomadaEm: Date | null;
+  readonly ultimaMensagemEm: Date;
+}
+
+export interface RepositorioRetomadas {
+  paradas(antesDe: Date, maximoRetomadas: number, limite: number): Promise<ConversaParada[]>;
+  registrar(conversaId: string, texto: string): Promise<void>;
+}
+
+/** Direitos do titular e retenção (LGPD). */
+export interface RepositorioTitular {
+  exportar(contatoId: string): Promise<Record<string, unknown> | null>;
+  corrigirNome(contatoId: string, nome: string): Promise<boolean>;
+  anonimizar(contatoId: string): Promise<boolean>;
+  expurgar(corte: Date, opcoes: { simular: boolean }): Promise<ResultadoExpurgo>;
+}
+
+export interface ResultadoExpurgo {
+  readonly conversas: number;
+  readonly mensagens: number;
+  readonly contatos: number;
 }
 
 export interface UsuarioPainel {
@@ -195,6 +248,12 @@ export interface Relogio {
 
 export const relogioDoSistema: Relogio = { agora: () => new Date() };
 
+export interface ModeloMensagem {
+  readonly nome: string;
+  readonly idioma: string;
+  readonly parametros: readonly string[];
+}
+
 export interface EnvioCanal {
   readonly idExterno: string;
 }
@@ -204,6 +263,8 @@ export interface Canal {
   enviar(telefone: string, texto: string): Promise<Result<EnvioCanal>>;
   /** Manda a foto do produto junto da proposta. A legenda passa pelo auditor. */
   enviarImagem?(telefone: string, urlOuId: string, legenda: string): Promise<Result<EnvioCanal>>;
+  /** Modelo aprovado pela Meta, único jeito de falar fora da janela de 24 horas. */
+  enviarModelo?(telefone: string, modelo: ModeloMensagem): Promise<Result<EnvioCanal>>;
   /** Baixa a mídia que o cliente enviou, para transcrever ou ler. */
   baixarMidia?(midiaId: string): Promise<Result<{ conteudo: Buffer; mime: string }>>;
 }
@@ -227,6 +288,8 @@ export interface Metricas {
   /** Segundos até um vendedor assumir. O Decreto 11.034 fala em 60. */
   readonly medianaAteHumanoSegundos: number | null;
   readonly acimaDe60Segundos: number;
+  /** Mensagens que o cliente não recebeu, mesmo depois de repetir. */
+  readonly falhasDeEnvio: number;
 }
 
 export interface RepositorioMetricas {

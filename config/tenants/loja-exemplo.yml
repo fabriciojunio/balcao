@@ -107,6 +107,21 @@ escalonamento:
   max_falhas_auditor: 2
   max_rodadas_negociacao: 3
 
+# Aviso no celular de quem atende quando um cliente fica esperando.
+plantao:
+  telefone: "" # DDI, DDD e número. Vazio desliga.
+  intervalo_minutos: 5
+  modelo_aviso: "" # modelo aprovado na Meta, com um parâmetro: o motivo
+
+# Volta a chamar quem consentiu e parou de responder. A Meta só aceita modelo
+# aprovado depois de 24 horas de silêncio.
+retomada:
+  ativa: false
+  modelo: ""
+  apos_horas: 24
+  intervalo_horas: 72
+  maximo: 2
+
 textos:
   audio_sem_transcricao: "Não consegui ouvir o áudio aqui. Pode me escrever, ou eu chamo um vendedor?"
   midia_recebida: "Recebi seu arquivo. Vou pedir para um vendedor dar uma olhada e te responder."

@@ -14,6 +14,7 @@ import type { Logger } from "./log.js";
 import { montarMensagens, montarPrompt, versaoDoPrompt } from "./modelo/prompt.js";
 import { contextoComValores, eventoDaResposta, processarResposta } from "./pipeline.js";
 import { avaliarEscopo } from "./dominio/escopo.js";
+import { lojaAberta } from "./dominio/horario.js";
 import { triar } from "./dominio/triagem.js";
 import { mesclarDefeitos } from "./dominio/visao.js";
 import type {
@@ -21,6 +22,7 @@ import type {
   Canal,
   ClienteModelo,
   ConversaRegistro,
+  MensagemRegistro,
   Relogio,
   RepositorioAuditoria,
   RepositorioAvaliacoes,
@@ -38,6 +40,8 @@ import type { ConfigTenant } from "./tenant/schema.js";
 export interface DependenciasOrquestrador {
   readonly config: ConfigTenant;
   readonly politica: PoliticaPreco;
+  /** Versão publicada no painel. Ausente quando vale a do arquivo da loja. */
+  readonly politicaId?: string | undefined;
   readonly tabelaParcelamento: TabelaParcelamento;
   readonly regraTroca: RegraTroca;
   readonly contextoBase: ContextoAuditoria;
@@ -73,6 +77,8 @@ export interface MensagemRecebida {
   readonly nome?: string;
   readonly tipo?: "texto" | "audio" | "imagem" | "outro";
   readonly midiaId?: string;
+  /** Pedaços de uma mensagem que o cliente quebrou. `texto` já traz todos. */
+  readonly partes?: ReadonlyArray<{ readonly texto: string; readonly idExterno?: string }>;
 }
 
 export interface ResultadoAtendimento {
@@ -85,15 +91,16 @@ export interface ResultadoAtendimento {
 }
 
 export async function atender(
-  entrada: MensagemRecebida,
+  recebida: MensagemRecebida,
   deps: DependenciasOrquestrador,
 ): Promise<Result<ResultadoAtendimento>> {
-  const maxTentativas = deps.maxTentativas ?? deps.config.escalonamento.max_falhas_auditor;
-  const maxPassos = deps.maxPassos ?? 5;
-
-  if (entrada.idExterno !== undefined && (await deps.conversas.mensagemJaProcessada(entrada.idExterno))) {
+  const entrada = await semRepetidas(recebida, deps);
+  if (entrada === null) {
     return ok({ conversaId: "", estado: "recepcao", respostas: [], escalou: false, ignorada: "duplicada" });
   }
+
+  const maxTentativas = deps.maxTentativas ?? deps.config.escalonamento.max_falhas_auditor;
+  const maxPassos = deps.maxPassos ?? 5;
 
   let conversa = await deps.conversas.abrirOuRecuperar(entrada.telefone, entrada.nome);
   const log = deps.log.filho({ conversaId: conversa.id, estado: conversa.estado });
@@ -112,7 +119,13 @@ export async function atender(
   // comando, em qualquer estado. É revogação de consentimento, não é
   // preferência de atendimento.
   const triagem = triar(midia.texto);
-  await deps.conversas.registrarMensagem(conversa.id, "entrada", midia.texto, entrada.idExterno);
+  const idsDaEntrada = new Set<string>();
+  for (const parte of entrada.partes ?? [{ texto: midia.texto, idExterno: entrada.idExterno }]) {
+    const gravada = await deps.conversas.registrarMensagem(conversa.id, "entrada", parte.texto, parte.idExterno);
+    idsDaEntrada.add(gravada.id);
+  }
+  // Quem respondeu à retomada volta para o atendimento normal.
+  if (conversa.estado === "retomada") conversa = await aplicarEvento(conversa, "cliente_voltou", deps);
   if (midia.memoria !== undefined) {
     conversa = await deps.conversas.atualizar(conversa.id, {
       memoria: { ...conversa.memoria, ...midia.memoria },
@@ -219,7 +232,7 @@ export async function atender(
 
   if (midia.escalar !== undefined || triagem.tipo === "escalar") {
     const motivo = midia.escalar ?? (triagem.tipo === "escalar" ? triagem.motivo : "fora_de_escopo");
-    const aviso = midia.aviso ?? deps.config.textos.chamando_vendedor;
+    const aviso = midia.aviso ?? avisoDeEscalonamento(deps);
     await enviar(conversa, aviso, deps);
     conversa = await escalar(conversa, motivo, midia.texto.slice(0, 200), deps);
     return ok({
@@ -254,7 +267,7 @@ export async function atender(
   let respondeu = false;
 
   for (let passo = 0; passo < maxPassos; passo++) {
-    const historico = await deps.conversas.historico(conversa.id, 20);
+    const historico = juntarEntrada(await deps.conversas.historico(conversa.id, 20), idsDaEntrada, midia.texto);
     const mensagens = montarMensagens({
       config: deps.config,
       estado: conversa.estado,
@@ -374,8 +387,9 @@ export async function atender(
 
   const motivo = escalonamentoPendente ?? motivoAutomatico;
   if (motivo !== null) {
-    await enviar(conversa, deps.config.textos.chamando_vendedor, deps);
-    respostas.push(deps.config.textos.chamando_vendedor);
+    const aviso = avisoDeEscalonamento(deps);
+    await enviar(conversa, aviso, deps);
+    respostas.push(aviso);
     conversa = await escalar(conversa, motivo, `estado ${conversa.estado}`, deps);
     return {
       ...ok({
@@ -389,6 +403,42 @@ export async function atender(
   }
 
   return ok({ conversaId: conversa.id, estado: conversa.estado, respostas, escalou: false });
+}
+
+/** Tira o que a Meta reenviou. Devolve null quando não sobra nada novo. */
+async function semRepetidas(
+  entrada: MensagemRecebida,
+  deps: DependenciasOrquestrador,
+): Promise<MensagemRecebida | null> {
+  const repetida = async (idExterno: string | undefined): Promise<boolean> =>
+    idExterno !== undefined && (await deps.conversas.mensagemJaProcessada(idExterno));
+
+  if (entrada.partes === undefined) return (await repetida(entrada.idExterno)) ? null : entrada;
+
+  const novas: Array<{ texto: string; idExterno?: string }> = [];
+  for (const parte of entrada.partes) {
+    if (!(await repetida(parte.idExterno))) novas.push(parte);
+  }
+  return novas.length === 0 ? null : { ...entrada, texto: novas.map((p) => p.texto).join("\n"), partes: novas };
+}
+
+/** O modelo lê os pedaços como uma mensagem só. No banco ficam como chegaram. */
+function juntarEntrada(
+  historico: readonly MensagemRegistro[],
+  ids: ReadonlySet<string>,
+  texto: string,
+): MensagemRegistro[] {
+  if (ids.size < 2) return [...historico];
+  const primeira = historico.findIndex((m) => ids.has(m.id));
+  return historico.flatMap((m, i) => (!ids.has(m.id) ? [m] : i === primeira ? [{ ...m, texto }] : []));
+}
+
+/** Com a loja fechada, prometer vendedor "só um instante" é mentira. */
+function avisoDeEscalonamento(deps: DependenciasOrquestrador): string {
+  const { tenant, textos } = deps.config;
+  return lojaAberta(tenant.horario, tenant.fuso, deps.relogio.agora())
+    ? textos.chamando_vendedor
+    : textos.fora_do_horario;
 }
 
 function dependenciasFerramentas(
@@ -406,6 +456,7 @@ function dependenciasFerramentas(
     propostas: deps.propostas,
     leads: deps.leads,
     relogio: deps.relogio,
+    ...(deps.politicaId === undefined ? {} : { politicaId: deps.politicaId }),
     versaoModelo,
     versaoPrompt: versaoDoPrompt(
       montarPrompt({ config: deps.config, estado: "negociacao", memoria: {} }),
@@ -436,7 +487,10 @@ async function enviar(
       : await deps.canal.enviar(conversa.telefone, texto);
   const idExterno = envio.ok ? envio.value.idExterno : undefined;
   await deps.conversas.registrarMensagem(conversa.id, "saida", texto, idExterno);
-  if (!envio.ok) deps.log.error("canal.falha_no_envio", { motivo: envio.error.message });
+  if (!envio.ok) {
+    deps.log.error("canal.falha_no_envio", { motivo: envio.error.message });
+    await deps.auditoria.registrar("falha_no_envio", { motivo: envio.error.message }, conversa.id);
+  }
 }
 
 async function escalar(

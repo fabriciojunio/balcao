@@ -29,36 +29,25 @@
 - Áudio transcrito, foto lida como pré-avaliação e envio de imagem do produto
 - Pré-avaliação obrigatória em toda mensagem com valor de troca
 - Bloqueio de escassez e prazo sem comprovação da ferramenta
+- Métricas de operação no painel e coleta pelo Prometheus
+- Mensagem picotada agrupada, fila por telefone e repetição do envio
+- Estoque, política de preço e tabela de troca pelo painel, com versão e trilha
+- Aviso no celular do plantão
+- Retomada com consentimento, limite de duas e horário da loja
+- Expurgo de retenção e direitos do titular pelo painel
+- Importação do estoque por CSV
 
-## Próximo
+## Depende da primeira loja
 
-**0. Métricas de operação**
-Taxa de contenção, resolução, tempo até o vendedor assumir (o Decreto fala em
-60 segundos), bloqueios do auditor e propostas emitidas. As referências de
-mercado estão em `docs/pesquisa.md`. É o que falta para o dono medir sem
-depender do nosso relato.
+**1. Conector direto com o ERP**
+O CSV atende qualquer sistema que exporte. O conector direto espera saber qual é o ERP.
 
+**2. Credenciais da Meta e modelos aprovados**
+Sem elas, o WhatsApp, o aviso do plantão fora da janela de 24 horas e a retomada ficam desligados.
 
-**1. Conectores de estoque**
-Um adaptador por sistema, mesma interface. Começa pelo ERP da primeira loja, descoberto na fase 0.
-Enquanto não existir, o painel é a fonte de verdade do estoque de vitrine.
-
-**2. Fila e agrupamento de mensagem picotada**
-Hoje cada mensagem é atendida na hora. Falta a espera de poucos segundos para juntar mensagem
-quebrada em três partes, e a fila com repetição em caso de falha de envio.
-
-**3. Edição da política e da tabela de troca pelo painel**
-O modelo de dados já versiona; falta a tela. Enquanto isso, os valores vêm do arquivo da loja.
-
-**4. Observabilidade**
-Métricas de escalonamento, bloqueio do auditor e tempo de resposta, com alerta no celular de quem
-está de plantão.
-
-**5. Retomada de lead**
-Templates aprovados na Meta, respeito ao consentimento e limite de duas retomadas.
-
-**6. Expurgo automático**
-Rotina de retenção conforme `conformidade.retencao_conversas_dias` e anonimização a pedido.
+**3. Fila gravada em disco**
+Hoje a espera da mensagem picotada fica na memória. O encerramento normal atende o que falta, mas
+uma queda brusca nesses segundos perde a mensagem.
 
 ## Depois
 

@@ -7,13 +7,16 @@ import type { Env } from "../lib/env.js";
 import { loggerSilencioso } from "../lib/log.js";
 import { clienteSimulador } from "../lib/modelo/simulador.js";
 import { montarOrquestrador } from "../lib/montagem.js";
+import { criarMedidor, type Medidor } from "../lib/observabilidade.js";
 import type { ProdutoEmEstoque, Relogio } from "../lib/portas.js";
+import { criarGestaoPrecos } from "../lib/precos.js";
 import { gerarHashSenha } from "../lib/sessao.js";
 import { config } from "./fixtures.js";
 
 const SEGREDO = "segredo-de-teste-com-mais-de-32-caracteres";
 const APP_SECRET = "app-secret-de-teste";
 const SENHA = "senha-do-dono";
+const TOKEN_METRICAS = "token-de-coleta-com-mais-de-32-caracteres";
 
 const relogio: Relogio = { agora: () => new Date("2026-08-03T14:00:00.000Z") };
 
@@ -30,6 +33,7 @@ const env = {
   AGENTE_ATIVO: "true",
   LOG_NIVEL: "error",
   JANELA_AGRUPAMENTO_MS: 0,
+  METRICAS_TOKEN: TOKEN_METRICAS,
 } as Env;
 
 const PRODUTO: ProdutoEmEstoque = {
@@ -46,6 +50,7 @@ const PRODUTO: ProdutoEmEstoque = {
 let app: ServidorBalcao;
 let adaptadores: AdaptadoresMemoria;
 let agente: { ativo: boolean };
+let medidor: Medidor;
 
 /** O painel é formulário HTML: os testes postam do mesmo jeito que o navegador. */
 function form(campos: Record<string, string>) {
@@ -76,25 +81,28 @@ function webhookCom(texto: string, idExterno = "wamid.1"): string {
   });
 }
 
-async function entrar(): Promise<string> {
+async function entrar(email = "dono@loja.com"): Promise<string> {
   const resposta = await app.inject({
     method: "POST",
     url: "/painel/entrar",
-    ...form({ email: "dono@loja.com", senha: SENHA }),
+    ...form({ email, senha: SENHA }),
   });
   return resposta.cookies[0]?.value ?? "";
 }
 
-beforeEach(() => {
+beforeEach(async () => {
+  medidor = criarMedidor();
   adaptadores = criarAdaptadoresMemoria({
     relogio,
     produtos: [PRODUTO],
     tabelaTroca: { "galaxy s22": reais(1200) },
     usuarios: [
       { id: "u-1", email: "dono@loja.com", nome: "Dono", papel: "dono", senhaHash: gerarHashSenha(SENHA) },
+      { id: "u-2", email: "vendedor@loja.com", nome: "Vendedor", papel: "vendedor", senhaHash: gerarHashSenha(SENHA) },
     ],
   });
   agente = { ativo: true };
+  const precos = await criarGestaoPrecos(config, adaptadores.politicas);
 
   const deps = montarOrquestrador({
     config,
@@ -110,6 +118,7 @@ beforeEach(() => {
     },
     modelo: clienteSimulador(),
     canal: adaptadores.canal,
+    precos,
     relogio,
     log: loggerSilencioso,
     agenteAtivo: () => agente.ativo,
@@ -120,6 +129,9 @@ beforeEach(() => {
     deps,
     usuarios: adaptadores.usuarios,
     metricas: adaptadores.metricas,
+    titular: adaptadores.titular,
+    precos,
+    medidor,
     log: loggerSilencioso,
     agente,
   });
@@ -382,5 +394,187 @@ describe("conversa e auditoria", () => {
     const r = await app.inject({ method: "GET", url: "/simulador", cookies: { balcao_sessao: cookie } });
     expect(r.body).not.toContain("<script>alert(1)</script>");
     expect(r.body).toContain("&lt;script&gt;");
+  });
+});
+
+describe("gestão da loja pelo painel", () => {
+  const abrir = (url: string, cookie: string) => app.inject({ method: "GET", url, cookies: { balcao_sessao: cookie } });
+  const postar = (url: string, cookie: string, campos: Record<string, string>) =>
+    app.inject({ method: "POST", url, cookies: { balcao_sessao: cookie }, ...form(campos) });
+
+  const POLITICA = {
+    margem: "12,5",
+    teto_novo: "3",
+    teto_seminovo: "6",
+    teto_acessorio: "10",
+    concessao: "0; 1; 3",
+    alcada: "200",
+    parcelas: "1: 0; 2: 2,4",
+  };
+
+  async function propostaPendente(): Promise<string> {
+    const { id } = await adaptadores.propostas.criar({
+      conversaId: "c-1",
+      precoProduto: reais(3000),
+      valorAparelhoUsado: 0,
+      diferencaAPagar: reais(3000),
+      exigeAprovacaoHumana: true,
+      situacao: "aguardando_aprovacao",
+      validadeAte: relogio.agora(),
+      versaoModelo: "m",
+      versaoPrompt: "p",
+    });
+    return id;
+  }
+
+  it("vendedor não aprova proposta acima da alçada", async () => {
+    const id = await propostaPendente();
+    const r = await postar("/painel/aprovar", await entrar("vendedor@loja.com"), { id });
+    expect(r.statusCode).toBe(403);
+    expect((await adaptadores.propostas.porId(id))?.situacao).toBe("aguardando_aprovacao");
+  });
+
+  it("aprova uma vez só, com um registro na trilha", async () => {
+    const id = await propostaPendente();
+    const cookie = await entrar();
+    await postar("/painel/aprovar", cookie, { id });
+    await postar("/painel/aprovar", cookie, { id });
+    expect(adaptadores.estado.auditoria.filter((a) => a.tipo === "proposta_aprovada")).toHaveLength(1);
+  });
+
+  it.each(["/painel/precos", "/painel/troca", "/painel/troca/remover", "/painel/estoque", "/painel/titular/nome", "/painel/titular/anonimizar"])(
+    "%s recusa vendedor e quem não entrou",
+    async (url) => {
+      expect((await postar(url, await entrar("vendedor@loja.com"), {})).statusCode).toBe(403);
+      expect((await postar(url, "", {})).statusCode).toBe(401);
+    },
+  );
+
+  it("publica a política e ela vale na negociação seguinte", async () => {
+    const cookie = await entrar();
+    expect((await abrir("/painel/precos", cookie)).body).toContain("arquivo de configuração da loja");
+
+    expect((await postar("/painel/precos", cookie, POLITICA)).statusCode).toBe(303);
+    const { body } = await abrir("/painel/precos", cookie);
+    expect(body).toContain("versão 1");
+    expect(body).toContain('value="12,5"');
+    expect(adaptadores.estado.politicas[0]?.conteudo).toMatchObject({
+      margem_minima_percentual: 12.5,
+      concessao_por_rodada: [0, 1, 3],
+      taxas_parcelamento: { "1": 0, "2": 2.4 },
+    });
+  });
+
+  it.each([
+    ["campo vazio", { margem: "" }],
+    ["margem impossível", { margem: "120" }],
+    ["concessão que diminui", { concessao: "4; 2" }],
+    ["parcela ilegível", { parcelas: "duas: 3" }],
+  ])("recusa política com %s", async (_caso, troca) => {
+    const r = await postar("/painel/precos", await entrar(), { ...POLITICA, ...troca });
+    expect(r.statusCode).toBe(422);
+    expect(r.body).toContain("Nada foi publicado");
+    expect(adaptadores.estado.politicas).toHaveLength(0);
+  });
+
+  it("inclui, altera e tira modelo da tabela de troca", async () => {
+    const cookie = await entrar();
+    await postar("/painel/troca", cookie, { modelo: "iPhone 12", valor: "1.500,00" });
+    expect(await adaptadores.tabelaTroca.buscar("iphone 12")).toMatchObject({ valorBase: reais(1500) });
+    expect((await postar("/painel/troca", cookie, { modelo: "iPhone 12", valor: "abc" })).statusCode).toBe(422);
+
+    await postar("/painel/troca/remover", cookie, { modelo: "iPhone 12" });
+    expect(await adaptadores.tabelaTroca.buscar("iphone 12")).toBeNull();
+  });
+
+  it("ajusta o estoque e recusa quantidade negativa", async () => {
+    const cookie = await entrar();
+    expect((await abrir("/painel/estoque", cookie)).body).toContain("iPhone 14");
+    await postar("/painel/estoque", cookie, { id: PRODUTO.id, quantidade: "7", preco: "3.100,00" });
+    expect(await adaptadores.estoque.porId(PRODUTO.id)).toMatchObject({ quantidade: 7, precoTabela: reais(3100) });
+
+    const campos = { id: PRODUTO.id, quantidade: "-1", preco: "3.100,00" };
+    expect((await postar("/painel/estoque", cookie, campos)).statusCode).toBe(422);
+    expect((await postar("/painel/estoque", cookie, { ...campos, id: "outro", quantidade: "1" })).statusCode).toBe(404);
+  });
+
+  it.each(["abc", "-5", "0", "1e9"])("período de métricas inválido (%s) cai em 30 dias", async (dias) => {
+    const r = await abrir(`/api/metricas?dias=${dias}`, await entrar());
+    expect(r.statusCode).toBe(200);
+    expect(r.json()).toMatchObject({ desde: "2026-07-04T14:00:00.000Z" });
+  });
+});
+
+describe("direitos do titular", () => {
+  async function conversaDoCliente() {
+    const c = await adaptadores.conversas.abrirOuRecuperar("5514999990000", "Ana");
+    await adaptadores.conversas.registrarMensagem(c.id, "entrada", "meu e-mail é ana@exemplo.com");
+    return c;
+  }
+  const postar = async (url: string, campos: Record<string, string>) =>
+    app.inject({ method: "POST", url, cookies: { balcao_sessao: await entrar() }, ...form(campos) });
+
+  it("exporta tudo o que a loja tem do cliente", async () => {
+    const c = await conversaDoCliente();
+    const r = await app.inject({
+      method: "GET",
+      url: `/painel/titular/${c.contatoId}/exportar`,
+      cookies: { balcao_sessao: await entrar() },
+    });
+    expect(r.headers["content-disposition"]).toContain("attachment");
+    expect(r.headers["cache-control"]).toBe("no-store");
+    expect(r.body).toContain("ana@exemplo.com");
+  });
+
+  it("corrige o nome", async () => {
+    const c = await conversaDoCliente();
+    await postar("/painel/titular/nome", { contatoId: c.contatoId, conversaId: c.id, nome: " Ana Souza " });
+    expect((await adaptadores.conversas.porId(c.id))?.nomeContato).toBe("Ana Souza");
+  });
+
+  it("só elimina com a palavra de confirmação", async () => {
+    const c = await conversaDoCliente();
+    const campos = { contatoId: c.contatoId, conversaId: c.id };
+    await postar("/painel/titular/anonimizar", { ...campos, confirmacao: "sim" });
+    expect(adaptadores.estado.mensagens).toHaveLength(1);
+
+    await postar("/painel/titular/anonimizar", { ...campos, confirmacao: "ELIMINAR" });
+    expect(adaptadores.estado.mensagens).toHaveLength(0);
+    const depois = await adaptadores.conversas.porId(c.id);
+    expect(depois?.telefone).toBe(`anonimizado-${c.contatoId}`);
+    expect(depois?.nomeContato).toBeUndefined();
+  });
+
+  it("vendedor não vê a área de dados do cliente", async () => {
+    const c = await conversaDoCliente();
+    const r = await app.inject({
+      method: "GET",
+      url: `/painel/conversa/${c.id}`,
+      cookies: { balcao_sessao: await entrar("vendedor@loja.com") },
+    });
+    expect(r.body).not.toContain("Eliminar dados");
+  });
+});
+
+describe("coleta de métricas", () => {
+  it("exige o token e não expõe dado do cliente", async () => {
+    const corpo = webhookCom("tem iPhone 14?");
+    await app.inject({
+      method: "POST",
+      url: "/api/whatsapp",
+      headers: { "content-type": "application/json", "x-hub-signature-256": assinar(corpo) },
+      payload: corpo,
+    });
+    await app.aguardarProcessamento();
+
+    expect((await app.inject({ method: "GET", url: "/metricas" })).statusCode).toBe(401);
+    const r = await app.inject({
+      method: "GET",
+      url: "/metricas",
+      headers: { authorization: `Bearer ${TOKEN_METRICAS}` },
+    });
+    expect(r.statusCode).toBe(200);
+    expect(r.body).toContain('balcao_atendimentos_total{desfecho="respondeu"} 1');
+    expect(r.body).not.toContain("5514999990000");
   });
 });

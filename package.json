@@ -26,6 +26,8 @@
     "demo": "tsx scripts/demo.ts",
     "test:integration": "vitest run --config vitest.integration.config.ts",
     "expurgar": "tsx scripts/expurgar.ts",
+    "retomar": "tsx scripts/retomar.ts",
+    "estoque:importar": "tsx scripts/importar-estoque.ts",
     "evidencias": "tsx scripts/evidencias.ts"
   },
   "dependencies": {

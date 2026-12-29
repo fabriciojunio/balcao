@@ -10,6 +10,8 @@ import { reais } from "../../lib/dinheiro.js";
 import type { Env } from "../../lib/env.js";
 import { loggerSilencioso } from "../../lib/log.js";
 import { clienteSimulador } from "../../lib/modelo/simulador.js";
+import { criarMedidor } from "../../lib/observabilidade.js";
+import { criarGestaoPrecos } from "../../lib/precos.js";
 import { montarOrquestrador } from "../../lib/montagem.js";
 import { atender } from "../../lib/orquestrador.js";
 import type { Canal, Relogio } from "../../lib/portas.js";
@@ -159,6 +161,7 @@ beforeEach(async () => {
 
   repos = repositoriosPrisma({ db, tenantId, relogio });
   agente = { ativo: true };
+  const precos = await criarGestaoPrecos(config, repos.politicas);
 
   deps = montarOrquestrador({
     config,
@@ -174,6 +177,7 @@ beforeEach(async () => {
     },
     modelo: clienteSimulador(),
     canal,
+    precos,
     relogio,
     log: loggerSilencioso,
     agenteAtivo: () => agente.ativo,
@@ -184,6 +188,9 @@ beforeEach(async () => {
     deps,
     usuarios: repos.usuarios,
     metricas: repos.metricas,
+    titular: repos.titular,
+    precos,
+    medidor: criarMedidor(),
     log: loggerSilencioso,
     agente,
   });

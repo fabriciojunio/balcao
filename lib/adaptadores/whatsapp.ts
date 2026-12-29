@@ -12,83 +12,84 @@ export interface OpcoesWhatsApp {
   readonly timeoutMs: number;
 }
 
+/**
+ * Falhas em que o pedido nem chegou à Meta, e por isso dá para repetir. Com
+ * tempo estourado ou conexão cortada no meio, a mensagem pode já ter saído.
+ */
+const SEM_CONEXAO: ReadonlySet<string> = new Set([
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "UND_ERR_CONNECT_TIMEOUT",
+]);
+
 export function canalWhatsApp(opcoes: OpcoesWhatsApp): Canal {
+  const autorizacao = { authorization: `Bearer ${opcoes.token}` };
+  const buscar = (url: string, init: RequestInit = {}): Promise<Response> =>
+    fetch(url, { ...init, signal: AbortSignal.timeout(opcoes.timeoutMs) });
+
+  const mandar = async (telefone: string, conteudo: Record<string, unknown>): Promise<Result<EnvioCanal>> => {
+    try {
+      const resposta = await buscar(`${opcoes.apiUrl}/${opcoes.phoneNumberId}/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", ...autorizacao },
+        body: JSON.stringify({
+          messaging_product: "whatsapp",
+          recipient_type: "individual",
+          to: telefone,
+          ...conteudo,
+        }),
+      });
+
+      if (!resposta.ok) {
+        return erro("INTERNO", `Meta devolveu HTTP ${resposta.status}`, {
+          corpo: (await resposta.text()).slice(0, 400),
+          transitoria: resposta.status === 429 || resposta.status >= 500,
+        });
+      }
+
+      const corpo = (await resposta.json()) as { messages?: Array<{ id?: string }> };
+      return ok({ idExterno: corpo.messages?.[0]?.id ?? "" });
+    } catch (e) {
+      const falha = e as Error;
+      return erro("INTERNO", `Falha ao enviar pelo WhatsApp: ${falha.message}`, {
+        transitoria: SEM_CONEXAO.has((falha.cause as { code?: string } | undefined)?.code ?? ""),
+      });
+    }
+  };
+
   return {
     nome: "meta_cloud_api",
 
-    async enviar(telefone, texto): Promise<Result<EnvioCanal>> {
-      const controle = new AbortController();
-      const alarme = setTimeout(() => controle.abort(), opcoes.timeoutMs);
+    enviar: (telefone, texto) => mandar(telefone, { type: "text", text: { preview_url: false, body: texto } }),
 
-      try {
-        const resposta = await fetch(`${opcoes.apiUrl}/${opcoes.phoneNumberId}/messages`, {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            authorization: `Bearer ${opcoes.token}`,
-          },
-          body: JSON.stringify({
-            messaging_product: "whatsapp",
-            recipient_type: "individual",
-            to: telefone,
-            type: "text",
-            text: { preview_url: false, body: texto },
-          }),
-          signal: controle.signal,
-        });
-
-        if (!resposta.ok) {
-          return erro("INTERNO", `Meta devolveu HTTP ${resposta.status}`, {
-            corpo: (await resposta.text()).slice(0, 400),
-          });
-        }
-
-        const corpo = (await resposta.json()) as { messages?: Array<{ id?: string }> };
-        return ok({ idExterno: corpo.messages?.[0]?.id ?? "" });
-      } catch (e) {
-        return erro("INTERNO", `Falha ao enviar pelo WhatsApp: ${(e as Error).message}`);
-      } finally {
-        clearTimeout(alarme);
-      }
+    enviarImagem(telefone, urlOuId, legenda) {
+      const origem = /^https?:\/\//.test(urlOuId) ? { link: urlOuId } : { id: urlOuId };
+      return mandar(telefone, { type: "image", image: { ...origem, caption: legenda } });
     },
 
-    async enviarImagem(telefone, urlOuId, legenda): Promise<Result<EnvioCanal>> {
-      const porUrl = /^https?:///.test(urlOuId);
-      const imagem = porUrl ? { link: urlOuId, caption: legenda } : { id: urlOuId, caption: legenda };
-
-      try {
-        const resposta = await fetch(`${opcoes.apiUrl}/${opcoes.phoneNumberId}/messages`, {
-          method: "POST",
-          headers: { "content-type": "application/json", authorization: `Bearer ${opcoes.token}` },
-          body: JSON.stringify({
-            messaging_product: "whatsapp",
-            to: telefone,
-            type: "image",
-            image: imagem,
-          }),
-        });
-
-        if (!resposta.ok) {
-          return erro("INTERNO", `Meta devolveu HTTP ${resposta.status} no envio de imagem`);
-        }
-        const corpo = (await resposta.json()) as { messages?: Array<{ id?: string }> };
-        return ok({ idExterno: corpo.messages?.[0]?.id ?? "" });
-      } catch (e) {
-        return erro("INTERNO", `Falha ao enviar imagem: ${(e as Error).message}`);
-      }
-    },
+    enviarModelo: (telefone, modelo) =>
+      mandar(telefone, {
+        type: "template",
+        template: {
+          name: modelo.nome,
+          language: { code: modelo.idioma },
+          components:
+            modelo.parametros.length === 0
+              ? []
+              : [{ type: "body", parameters: modelo.parametros.map((text) => ({ type: "text", text })) }],
+        },
+      }),
 
     async baixarMidia(midiaId) {
       try {
-        const meta = await fetch(`${opcoes.apiUrl}/${midiaId}`, {
-          headers: { authorization: `Bearer ${opcoes.token}` },
-        });
+        const meta = await buscar(`${opcoes.apiUrl}/${encodeURIComponent(midiaId)}`, { headers: autorizacao });
         if (!meta.ok) return erro("NAO_ENCONTRADO", `Mídia ${midiaId} não encontrada.`);
 
         const { url, mime_type } = (await meta.json()) as { url?: string; mime_type?: string };
         if (url === undefined) return erro("NAO_ENCONTRADO", "Mídia sem URL de download.");
 
-        const arquivo = await fetch(url, { headers: { authorization: `Bearer ${opcoes.token}` } });
+        const arquivo = await buscar(url, { headers: autorizacao });
         if (!arquivo.ok) return erro("INTERNO", `Download da mídia devolveu ${arquivo.status}.`);
 
         return ok({

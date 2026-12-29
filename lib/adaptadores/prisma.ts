@@ -21,11 +21,13 @@ import type {
   RepositorioPropostas,
   RepositorioTabelaTroca,
   RepositorioMetricas,
+  RepositorioPoliticas,
   RepositorioUsuarios,
   Reserva,
 } from "../portas.js";
 import { erro, ok, type Result } from "../result.js";
 import { normalizarChave } from "../texto.js";
+import { repositorioRetomadas, repositorioTitular } from "./titular.js";
 import { calcularMetricas } from "../dominio/metricas.js";
 import { modeloCombina } from "../dominio/troca.js";
 
@@ -145,7 +147,8 @@ export function repositorioEstoque(opcoes: OpcoesPrisma): RepositorioEstoque {
           ...(filtro.precoMaximo === undefined ? {} : { precoTabela: { lte: filtro.precoMaximo } }),
         },
         orderBy: { precoTabela: "asc" },
-        take: 10,
+        // Folga para o domínio escolher: os dez mais baratos podem não ter o modelo pedido.
+        take: 200,
       });
 
       return linhas.map(produtoDeLinha);
@@ -186,6 +189,23 @@ export function repositorioEstoque(opcoes: OpcoesPrisma): RepositorioEstoque {
           : erro("CONFLITO", "Sem unidade disponível para reservar.");
       }
     },
+
+    async listar(limite) {
+      const linhas = await db.produto.findMany({
+        where: { tenantId, ativo: true },
+        orderBy: { descricao: "asc" },
+        take: limite,
+      });
+      return linhas.map(produtoDeLinha);
+    },
+
+    async ajustar(produtoId, dados) {
+      const { count } = await db.produto.updateMany({
+        where: { id: produtoId, tenantId },
+        data: { ...dados, sincronizadoEm: opcoes.relogio.agora() },
+      });
+      return count > 0;
+    },
   };
 }
 
@@ -202,6 +222,56 @@ export function repositorioTabelaTroca(opcoes: OpcoesPrisma): RepositorioTabelaT
         }
       }
       return null;
+    },
+
+    listar: () =>
+      opcoes.db.tabelaTroca.findMany({
+        where: { tenantId: opcoes.tenantId, ativo: true },
+        orderBy: { modelo: "asc" },
+        select: { modelo: true, valorBase: true },
+      }),
+
+    async salvar(modelo, valorBase) {
+      const { tenantId } = opcoes;
+      await opcoes.db.tabelaTroca.upsert({
+        where: { tenantId_modelo: { tenantId, modelo } },
+        create: { tenantId, modelo, valorBase },
+        update: { valorBase, ativo: true },
+      });
+    },
+
+    async desativar(modelo) {
+      await opcoes.db.tabelaTroca.updateMany({
+        where: { tenantId: opcoes.tenantId, modelo },
+        data: { ativo: false },
+      });
+    },
+  };
+}
+
+export function repositorioPoliticas(opcoes: OpcoesPrisma): RepositorioPoliticas {
+  const { db, tenantId } = opcoes;
+  const ultima = { where: { tenantId }, orderBy: { versao: "desc" as const } };
+
+  return {
+    async vigente() {
+      const linha = await db.politicaPreco.findFirst(ultima);
+      return linha === null ? null : { id: linha.id, versao: linha.versao, conteudo: linha.conteudo };
+    },
+
+    async publicar(conteudo, usuarioId) {
+      // A chave única (loja, versão) recusa duas publicações simultâneas.
+      const anterior = await db.politicaPreco.findFirst(ultima);
+      const linha = await db.politicaPreco.create({
+        data: {
+          tenantId,
+          versao: (anterior?.versao ?? 0) + 1,
+          conteudo: conteudo as Prisma.InputJsonValue,
+          criadaPor: usuarioId,
+          vigenteDe: opcoes.relogio.agora(),
+        },
+      });
+      return { id: linha.id, versao: linha.versao, conteudo };
     },
   };
 }
@@ -242,7 +312,7 @@ export function repositorioConversas(opcoes: OpcoesPrisma): RepositorioConversas
 
     async atualizar(conversaId, dados) {
       const linha = await db.conversa.update({
-        where: { id: conversaId },
+        where: { id: conversaId, tenantId },
         data: {
           ...(dados.estado === undefined ? {} : { estado: ESTADO_PARA_BANCO[dados.estado] as never }),
           ...(dados.rodadasNegociacao === undefined ? {} : { rodadasNegociacao: dados.rodadasNegociacao }),
@@ -354,7 +424,7 @@ export function repositorioAvaliacoes(opcoes: OpcoesPrisma): RepositorioAvaliaco
 
     async concluir(avaliacaoId, dados) {
       const linha = await db.avaliacaoUsado.update({
-        where: { id: avaliacaoId },
+        where: { id: avaliacaoId, tenantId },
         data: {
           ...(dados.respostas === undefined ? {} : { respostas: dados.respostas as Prisma.InputJsonValue }),
           ...(dados.valorApurado === undefined ? {} : { valorApurado: dados.valorApurado }),
@@ -418,6 +488,7 @@ export function repositorioPropostas(opcoes: OpcoesPrisma): RepositorioPropostas
           validadeAte: dados.validadeAte,
           versaoModelo: dados.versaoModelo,
           versaoPrompt: dados.versaoPrompt,
+          ...(dados.politicaId === undefined ? {} : { politicaId: dados.politicaId }),
         },
       });
       return paraRegistro(linha);
@@ -429,11 +500,11 @@ export function repositorioPropostas(opcoes: OpcoesPrisma): RepositorioPropostas
     },
 
     async aprovar(propostaId, usuarioId) {
-      const linha = await db.proposta.update({
-        where: { id: propostaId },
+      const { count } = await db.proposta.updateMany({
+        where: { id: propostaId, tenantId, situacao: "AGUARDANDO_APROVACAO" },
         data: { situacao: "ENVIADA", aprovadaPor: usuarioId },
       });
-      return paraRegistro(linha);
+      return count === 0 ? null : this.porId(propostaId);
     },
 
     async listarPendentes(limite) {
@@ -499,8 +570,9 @@ export function repositorioEscalonamentos(opcoes: OpcoesPrisma): RepositorioEsca
     },
 
     async assumir(escalonamentoId, usuarioId) {
-      await db.escalonamento.update({
-        where: { id: escalonamentoId },
+      // Quem assumiu primeiro fica: o segundo clique não troca o responsável.
+      await db.escalonamento.updateMany({
+        where: { id: escalonamentoId, tenantId, assumidoEm: null },
         data: { assumidoPor: usuarioId, assumidoEm: opcoes.relogio.agora() },
       });
     },
@@ -538,7 +610,7 @@ export function repositorioAuditoria(opcoes: OpcoesPrisma): RepositorioAuditoria
     async listar(limite) {
       const linhas = await opcoes.db.registroAuditoria.findMany({
         where: { tenantId: opcoes.tenantId },
-        orderBy: { criadoEm: "desc" },
+        orderBy: [{ criadoEm: "desc" }, { id: "desc" }],
         take: limite,
       });
       return linhas.map((r) => ({
@@ -568,7 +640,7 @@ export function repositorioMetricas(opcoes: OpcoesPrisma): RepositorioMetricas {
 
   return {
     async resumo(desde) {
-      const [conversas, escalonamentos, bloqueios, propostas] = await Promise.all([
+      const [conversas, escalonamentos, bloqueios, propostas, falhasDeEnvio] = await Promise.all([
         db.conversa.findMany({ where: { tenantId, criadoEm: { gte: desde } }, select: { id: true } }),
         db.escalonamento.findMany({
           where: { tenantId, criadoEm: { gte: desde } },
@@ -576,6 +648,7 @@ export function repositorioMetricas(opcoes: OpcoesPrisma): RepositorioMetricas {
         }),
         db.registroAuditoria.count({ where: { tenantId, tipo: "bloqueio_auditor", criadoEm: { gte: desde } } }),
         db.proposta.count({ where: { tenantId, criadoEm: { gte: desde } } }),
+        db.registroAuditoria.count({ where: { tenantId, tipo: "falha_no_envio", criadoEm: { gte: desde } } }),
       ]);
 
       const comEscalonamento = new Set(escalonamentos.map((e) => e.conversaId));
@@ -586,6 +659,7 @@ export function repositorioMetricas(opcoes: OpcoesPrisma): RepositorioMetricas {
         motivos: escalonamentos.map((e) => e.motivo.toLowerCase()),
         bloqueiosAuditor: bloqueios,
         propostas,
+        falhasDeEnvio,
         esperasSegundos: escalonamentos
           .filter((e): e is typeof e & { assumidoEm: Date } => e.assumidoEm !== null)
           .map((e) => Math.round((e.assumidoEm.getTime() - e.criadoEm.getTime()) / 1000)),
@@ -607,6 +681,9 @@ export function repositoriosPrisma(opcoes: OpcoesPrisma) {
     auditoria: repositorioAuditoria(opcoes),
     usuarios: repositorioUsuarios(opcoes),
     metricas: repositorioMetricas(opcoes),
+    politicas: repositorioPoliticas(opcoes),
+    retomadas: repositorioRetomadas(opcoes),
+    titular: repositorioTitular(opcoes),
   };
 }
 

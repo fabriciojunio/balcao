@@ -134,6 +134,9 @@ model Conversa {
   rodadasNegociacao Int            @default(0)
   memoria           Json           @default("{}")
   falhasAuditor     Int            @default(0)
+  // Vezes que a loja voltou a chamar depois do silêncio. O limite é duas.
+  retomadas         Int            @default(0)
+  retomadaEm        DateTime?
   ultimaMensagemEm  DateTime       @default(now())
   criadoEm          DateTime       @default(now())
   atualizadoEm      DateTime       @updatedAt

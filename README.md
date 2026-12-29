@@ -40,11 +40,19 @@ usado, cotação e proposta de troca) sem banco, sem GPU e sem WhatsApp.
 | Bateria de conversas de referência | pronto |
 | Áudio transcrito, foto como pré-avaliação, envio de imagem | pronto |
 | Triagem de pedido de humano e pedido de saída, antes do modelo | pronto |
-| Métricas de operação | falta (ver [docs/roadmap.md](docs/roadmap.md)) |
-| Conectores de estoque por ERP | falta (ver [docs/roadmap.md](docs/roadmap.md)) |
+| Mensagem quebrada em várias vira uma só, um atendimento por vez em cada telefone | pronto |
+| Repetição do envio em falha passageira, sem risco de mandar duas vezes | pronto |
+| Painel: estoque, política de preço com versão e tabela de troca | pronto |
+| Painel: exportar, corrigir e eliminar dados do cliente (LGPD) | pronto |
+| Métricas de operação no painel e coleta em `/metricas` (Prometheus) | pronto |
+| Aviso no celular do plantão quando um cliente espera vendedor | pronto |
+| Retomada de quem consentiu, no máximo duas vezes | pronto no código, depende de modelo aprovado na Meta |
+| Expurgo de retenção, por agendamento ou dentro do servidor | pronto |
+| Estoque importado de arquivo CSV | pronto |
+| Conector direto com o ERP da loja | depende do sistema da primeira loja |
 
-`298 testes de unidade` mais `31 de integração` contra PostgreSQL de verdade.
-Cobertura acima de 88% no conjunto e acima de 95% no domínio.
+`514 testes de unidade` mais `40 de integração` contra PostgreSQL de verdade.
+Cobertura de 88% no conjunto e acima de 95% no domínio.
 
 ```bash
 make verify                                    # tipos, lint, cobertura, configuração
@@ -71,6 +79,20 @@ Verificação completa antes de abrir PR:
 ```bash
 make verify                # tipos + lint + cobertura + configuração
 ```
+
+## Operação
+
+| Comando | O que faz |
+| --- | --- |
+| `npm run estoque:importar -- estoque.csv --simular` | Confere o CSV. Sem `--simular`, grava. Uma linha errada recusa o arquivo inteiro |
+| `npm run expurgar -- --simular` | Conta o que passou do prazo de retenção. Sem `--simular`, elimina |
+| `npm run retomar -- --simular` | Conta quem pode ser chamado de volta. Sem `--simular`, envia |
+
+Com `ROTINAS_INTERNAS=true`, o servidor faz o expurgo uma vez por dia e a retomada de hora em hora.
+Use só quando houver um processo no ar; com mais de um, agende os comandos.
+
+Colunas do CSV: `sku`, `descricao`, `categoria`, `preco`, `custo` e `quantidade`, mais `memoria_gb`,
+`cor` e `etiquetas` (separadas por `|`), que são opcionais.
 
 ## Como funciona uma resposta
 

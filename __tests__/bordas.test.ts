@@ -84,7 +84,7 @@ describe("métricas", () => {
       conversasComEscalonamento: 0,
       motivos: [],
       bloqueiosAuditor: 0,
-      propostas: 0,
+      propostas: 0, falhasDeEnvio: 0,
       esperasSegundos: [],
     });
     expect(m.taxaContencao).toBe(0);
@@ -97,7 +97,7 @@ describe("métricas", () => {
       conversasComEscalonamento: 1,
       motivos: ["frustracao", "frustracao", "pedido_do_cliente"],
       bloqueiosAuditor: 2,
-      propostas: 3,
+      propostas: 3, falhasDeEnvio: 0,
       esperasSegundos: [30, 61, 120],
     });
     expect(m.taxaContencao).toBe(75);
