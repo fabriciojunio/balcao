@@ -1,3 +1,4 @@
+import { ordenarPorPedido } from "../dominio/busca.js";
 import { formatarBRL, formatarPercentual, reais, type Centavos } from "../dinheiro.js";
 import type { EventoConversa, MotivoEscalonamento } from "../dominio/conversa.js";
 import {
@@ -47,6 +48,7 @@ export interface DependenciasFerramentas {
   readonly relogio: Relogio;
   readonly versaoModelo: string;
   readonly versaoPrompt: string;
+  readonly politicaId?: string;
 }
 
 export interface ResultadoFerramenta {
@@ -87,7 +89,9 @@ function json(valor: unknown): string {
   return JSON.stringify(valor);
 }
 
+/** Pelo painel o dado é sempre atual. O que envelhece é a cópia de outro sistema. */
 function estoqueVelho(produto: ProdutoEmEstoque, deps: DependenciasFerramentas): boolean {
+  if (deps.config.estoque.conector === "painel") return false;
   const idadeSegundos = (deps.relogio.agora().getTime() - produto.sincronizadoEm.getTime()) / 1000;
   return idadeSegundos > deps.config.estoque.idade_maxima_dado_segundos;
 }
@@ -110,7 +114,7 @@ const consultarEstoque: Manipulador = async (argumentos, { deps }) => {
     ...(a.preco_maximo_reais === undefined ? {} : { precoMaximo: reais(a.preco_maximo_reais) }),
   });
 
-  const disponiveis = encontrados.filter((p) => p.quantidade > 0);
+  const disponiveis = ordenarPorPedido(encontrados.filter((p) => p.quantidade > 0), a.termo);
   if (disponiveis.some((p) => estoqueVelho(p, deps))) {
     return ok({
       textoParaModelo: json({ erro: "estoque_desatualizado" }),
@@ -509,6 +513,7 @@ const montarPropostaTrocaFerramenta: Manipulador = async (argumentos, ctx) => {
     validadeAte: p.validadeAte,
     versaoModelo: ctx.deps.versaoModelo,
     versaoPrompt: ctx.deps.versaoPrompt,
+    ...(ctx.deps.politicaId === undefined ? {} : { politicaId: ctx.deps.politicaId }),
   });
 
   const validade = dataLegivel(p.validadeAte, ctx.deps.config.tenant.fuso);
@@ -600,6 +605,10 @@ const agendarVisita: Manipulador = async (argumentos, ctx) => {
   const a = argumentos as { data: string; periodo: "manha" | "tarde" };
   const horario = ctx.deps.config.tenant.horario;
   const dia = new Date(`${a.data}T12:00:00`);
+  if (Number.isNaN(dia.getTime()) || a.data < diaNaLoja(ctx.deps)) {
+    return ok({ textoParaModelo: json({ erro: "data_invalida" }), valores: {}, rodada: {} });
+  }
+
   const diaSemana = dia.getDay();
   const aberto =
     diaSemana === 0 ? horario.domingo !== null : diaSemana === 6 ? horario.sabado !== null : horario.seg_sex !== null;
@@ -618,8 +627,14 @@ const agendarVisita: Manipulador = async (argumentos, ctx) => {
     textoParaModelo: json({ agendado: true, marcador_data: "data_visita" }),
     valores: { data_visita: `${legivel} de ${a.periodo === "manha" ? "manhã" : "tarde"}` },
     rodada: { numeros: numerosNoTexto(legivel) },
+    memoria: { visita: `${a.data} ${a.periodo}` },
   });
 };
+
+/** Dia de hoje no fuso da loja, em AAAA-MM-DD. */
+function diaNaLoja(deps: DependenciasFerramentas): string {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: deps.config.tenant.fuso }).format(deps.relogio.agora());
+}
 
 const MANIPULADORES: Readonly<Record<NomeFerramenta, Manipulador>> = {
   consultar_estoque: consultarEstoque,

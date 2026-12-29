@@ -4,11 +4,17 @@
 import { fileURLToPath } from "node:url";
 import { canalWhatsApp } from "../lib/adaptadores/whatsapp.js";
 import { bancoCompartilhado, repositoriosPrisma } from "../lib/adaptadores/prisma.js";
+import { canalComRepeticao } from "../lib/adaptadores/repeticao.js";
 import { canalOficialConfigurado, validarEnv } from "../lib/env.js";
 import { criarLogger } from "../lib/log.js";
 import { comContingencia, criarCliente } from "../lib/modelo/index.js";
 import { montarOrquestrador } from "../lib/montagem.js";
+import { auditoriaMedida, criarMedidor, modeloMedido } from "../lib/observabilidade.js";
+import { escalonamentosComAviso } from "../lib/plantao.js";
 import { relogioDoSistema, type Canal } from "../lib/portas.js";
+import { criarGestaoPrecos } from "../lib/precos.js";
+import { retomarConversas } from "../lib/retomada.js";
+import { agendar } from "../lib/rotinas.js";
 import { carregarConfigDeArquivo } from "../lib/tenant/carregar.js";
 import { criarServidor } from "./servidor.js";
 
@@ -66,17 +72,24 @@ const canalMemoria: Canal = {
 
 const canal: Canal =
   config.value.canal.provedor === "meta_cloud_api" && canalOficialConfigurado(env)
-    ? canalWhatsApp({
-        apiUrl: env.WHATSAPP_API_URL,
-        phoneNumberId: env.WHATSAPP_PHONE_NUMBER_ID!,
-        token: env.WHATSAPP_TOKEN!,
-        timeoutMs: env.MODELO_TIMEOUT_MS,
-      })
+    ? canalComRepeticao(
+        canalWhatsApp({
+          apiUrl: env.WHATSAPP_API_URL,
+          phoneNumberId: env.WHATSAPP_PHONE_NUMBER_ID!,
+          token: env.WHATSAPP_TOKEN!,
+          timeoutMs: env.MODELO_TIMEOUT_MS,
+        }),
+        { log },
+      )
     : canalMemoria;
 
 if (config.value.canal.provedor === "meta_cloud_api" && canal.nome === "simulador") {
   log.warn("canal.credenciais_ausentes", { dica: "o servidor sobe, mas não fala com a Meta" });
 }
+
+const medidor = criarMedidor();
+const auditoria = auditoriaMedida(repositorios.auditoria, medidor);
+const precos = await criarGestaoPrecos(config.value, repositorios.politicas);
 
 const agente = { ativo: env.AGENTE_ATIVO === "true" };
 
@@ -89,10 +102,16 @@ const deps = montarOrquestrador({
     avaliacoes: repositorios.avaliacoes,
     propostas: repositorios.propostas,
     leads: repositorios.leads,
-    escalonamentos: repositorios.escalonamentos,
-    auditoria: repositorios.auditoria,
+    escalonamentos: escalonamentosComAviso(repositorios.escalonamentos, {
+      config: config.value,
+      canal,
+      relogio: relogioDoSistema,
+      log,
+    }),
+    auditoria,
   },
-  modelo,
+  modelo: modeloMedido(modelo, medidor),
+  precos,
   canal,
   relogio: relogioDoSistema,
   log,
@@ -104,6 +123,9 @@ const servidor = criarServidor({
   deps,
   usuarios: repositorios.usuarios,
   metricas: repositorios.metricas,
+  titular: repositorios.titular,
+  precos,
+  medidor,
   log,
   agente,
 });
@@ -116,9 +138,41 @@ log.info("servidor.no_ar", {
   modelo: modelo.versao,
 });
 
+const UMA_HORA_MS = 3_600_000;
+const paradas =
+  env.ROTINAS_INTERNAS === "false"
+    ? []
+    : [
+        agendar(
+          "expurgo",
+          24 * UMA_HORA_MS,
+          () => {
+            const dias = config.value.conformidade.retencao_conversas_dias;
+            const corte = new Date(Date.now() - dias * 24 * UMA_HORA_MS);
+            return repositorios.titular.expurgar(corte, { simular: false });
+          },
+          log,
+        ),
+        agendar(
+          "retomada",
+          UMA_HORA_MS,
+          () =>
+            retomarConversas({
+              config: config.value,
+              retomadas: repositorios.retomadas,
+              auditoria,
+              canal,
+              relogio: relogioDoSistema,
+              log,
+            }),
+          log,
+        ),
+      ];
+
 for (const sinal of ["SIGINT", "SIGTERM"] as const) {
   process.on(sinal, () => {
     log.info("servidor.encerrando", { sinal });
+    paradas.forEach((parar) => parar());
     void (async () => {
       await servidor.close();
       // Não derruba conversa no meio: espera o que já estava sendo atendido.

@@ -5,6 +5,35 @@ Versionamento semântico.
 
 ## [Não lançado]
 
+### Adicionado (operação da loja)
+
+- Mensagem que o cliente quebra em várias vira uma só, e cada telefone é atendido em fila.
+- Repetição do envio em falha passageira. Tempo estourado não repete, para não mandar duas vezes.
+- Painel com estoque, política de preço em versões e tabela de troca, só para dono e gerente.
+- Exportação, correção e eliminação dos dados do cliente na tela da conversa.
+- Coleta de métricas em `/metricas`, com token, e contagem de mensagens que não chegaram.
+- Aviso no celular do plantão, retomada com consentimento e importação de estoque por CSV.
+- `docs/incidente.md`, que o `LGPD.md` citava e não existia.
+
+### Corrigido
+
+- O expurgo falhava com dois ou mais contatos vencidos, porque todos recebiam o mesmo telefone.
+  Também deixava texto do cliente em anotações, escalonamentos e trilha.
+- Com o estoque mantido pelo painel, toda consulta ia para um vendedor cinco minutos depois do
+  cadastro, porque o dado era tratado como velho.
+- Pedir "iPhone 15" trazia o 13 e o 14: a busca ignorava palavra com menos de três letras.
+- Qualquer vendedor aprovava proposta acima da alçada, e a aprovação podia ser repetida.
+- Aprovar proposta e assumir atendimento não conferiam se o registro era da loja.
+- Período inválido derrubava a página de métricas.
+- Visita agendada não ficava anotada em lugar nenhum e aceitava data passada.
+- Fora do horário, o cliente ouvia que o vendedor viria "só um instante".
+- `JANELA_AGRUPAMENTO_MS` era lida e não fazia nada.
+- Tabelas e menu do painel passavam da largura da tela no celular.
+
+### Removido
+
+- Conector de estoque `api`, que a configuração aceitava e o sistema ignorava.
+
 ### Adicionado (rodada de pesquisa de mercado)
 
 - Áudio, foto e arquivo do cliente deixam de ser descartados. Áudio é

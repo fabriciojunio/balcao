@@ -4,8 +4,12 @@ import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest }
 import { assinaturaValida, mensagensDoWebhook } from "../lib/adaptadores/whatsapp.js";
 import type { Env } from "../lib/env.js";
 import type { Logger } from "../lib/log.js";
-import { atender, type DependenciasOrquestrador } from "../lib/orquestrador.js";
-import type { RepositorioMetricas, RepositorioUsuarios } from "../lib/portas.js";
+import { criarAgrupador } from "../lib/agrupador.js";
+import { podeGerir } from "../lib/dominio/permissoes.js";
+import type { Medidor } from "../lib/observabilidade.js";
+import { atender, type DependenciasOrquestrador, type MensagemRecebida } from "../lib/orquestrador.js";
+import type { RepositorioMetricas, RepositorioTitular, RepositorioUsuarios } from "../lib/portas.js";
+import type { GestaoPrecos } from "../lib/precos.js";
 import { criarSessao, lerSessao, senhaConfere } from "../lib/sessao.js";
 import {
   paginaAuditoria,
@@ -14,9 +18,13 @@ import {
   paginaLogin,
   paginaMetricas,
   paginaPropostas,
+  paginaSemPermissao,
   paginaSimulador,
 } from "./paginas.js";
 import { protegerContraExcesso } from "./protecao.js";
+import { registrarRotasDaLoja } from "./rotas/loja.js";
+import { registrarRotaDeMetricas } from "./rotas/metricas.js";
+import { registrarRotasDoTitular } from "./rotas/titular.js";
 
 const COOKIE_SESSAO = "balcao_sessao";
 
@@ -25,6 +33,9 @@ export interface OpcoesServidor {
   readonly deps: DependenciasOrquestrador;
   readonly usuarios: RepositorioUsuarios;
   readonly metricas: RepositorioMetricas;
+  readonly titular: RepositorioTitular;
+  readonly precos: GestaoPrecos;
+  readonly medidor: Medidor;
   readonly log: Logger;
   /** Interruptor compartilhado com o orquestrador. */
   readonly agente: { ativo: boolean };
@@ -47,7 +58,22 @@ export interface ServidorBalcao extends FastifyInstance {
 export function criarServidor(opcoes: OpcoesServidor): ServidorBalcao {
   const app = Fastify({ logger: false, bodyLimit: 1_048_576 });
   const { env, deps, log } = opcoes;
-  const emAndamento = new Set<Promise<void>>();
+  const atenderMensagem = async (mensagem: MensagemRecebida): Promise<void> => {
+    const inicio = performance.now();
+    const resultado = await atender(mensagem, deps);
+    if (!resultado.ok) log.error("atendimento.falhou", { motivo: resultado.error.message });
+
+    const desfecho = !resultado.ok
+      ? "falha"
+      : (resultado.value.ignorada ?? (resultado.value.escalou ? "escalou" : "respondeu"));
+    opcoes.medidor.contar("balcao_atendimentos_total", { desfecho });
+    opcoes.medidor.observar("balcao_atendimento_duracao_segundos", (performance.now() - inicio) / 1000);
+  };
+  const agrupador = criarAgrupador({
+    janelaMs: env.JANELA_AGRUPAMENTO_MS ?? deps.config.canal.janela_resposta_segundos * 1000,
+    atender: atenderMensagem,
+    log,
+  });
 
   protegerContraExcesso(app);
   void app.register(cookie);
@@ -114,18 +140,8 @@ export function criarServidor(opcoes: OpcoesServidor): ServidorBalcao {
     }
 
     // Responder rápido é exigência da Meta: o atendimento segue em segundo
-    // plano, registrado para o encerramento esperar o que está em andamento.
-    const tarefa = (async () => {
-      for (const mensagem of mensagensDoWebhook(corpo.json)) {
-        const resultado = await atender(mensagem, deps);
-        if (!resultado.ok) log.error("atendimento.falhou", { motivo: resultado.error.message });
-      }
-    })();
-
-    emAndamento.add(tarefa);
-    void tarefa
-      .catch((e: unknown) => log.error("atendimento.excecao", { motivo: String(e) }))
-      .finally(() => emAndamento.delete(tarefa));
+    // plano, e o encerramento espera o que está em andamento.
+    for (const mensagem of mensagensDoWebhook(corpo.json)) agrupador.receber(mensagem);
 
     return resposta.status(200).send({ recebido: true });
   });
@@ -148,8 +164,7 @@ export function criarServidor(opcoes: OpcoesServidor): ServidorBalcao {
 
     const { texto } = requisicao.body as { texto?: string };
     if (texto !== undefined && texto.trim() !== "") {
-      const r = await atender({ telefone: telefoneSimulador, texto: texto.trim() }, deps);
-      if (!r.ok) log.error("simulador.falhou", { motivo: r.error.message });
+      await atenderMensagem({ telefone: telefoneSimulador, texto: texto.trim() });
     }
     return resposta.redirect("/simulador", 303);
   });
@@ -224,14 +239,15 @@ export function criarServidor(opcoes: OpcoesServidor): ServidorBalcao {
   });
 
   app.get("/painel/conversa/:id", async (requisicao, resposta) => {
-    if (autenticado(requisicao) === null) return html(resposta, paginaLogin(), 401);
+    const usuario = autenticado(requisicao);
+    if (usuario === null) return html(resposta, paginaLogin(), 401);
 
     const { id } = requisicao.params as { id: string };
     const conversa = await deps.conversas.porId(id);
     if (conversa === null) return resposta.status(404).send("conversa não encontrada");
 
     const mensagens = await deps.conversas.historico(id, 200);
-    return html(resposta, paginaConversa(conversa, mensagens));
+    return html(resposta, paginaConversa(conversa, mensagens, podeGerir(usuario.papel)));
   });
 
   app.get("/painel/propostas", async (requisicao, resposta) => {
@@ -243,27 +259,29 @@ export function criarServidor(opcoes: OpcoesServidor): ServidorBalcao {
     const usuario = autenticado(requisicao);
     if (usuario === null) return html(resposta, paginaLogin(), 401);
 
+    if (!podeGerir(usuario.papel)) return html(resposta, paginaSemPermissao(), 403);
+
     const { id } = requisicao.body as { id?: string };
-    if (id !== undefined) {
-      await deps.propostas.aprovar(id, usuario.id);
+    if (id !== undefined && (await deps.propostas.aprovar(id, usuario.id)) !== null) {
       await deps.auditoria.registrar("proposta_aprovada", { propostaId: id, por: usuario.id });
     }
     return resposta.redirect("/painel/propostas", 303);
   });
 
-  const inicioDoPeriodo = (dias: number): Date =>
-    new Date(deps.relogio.agora().getTime() - dias * 86_400_000);
+  const inicioDoPeriodo = (requisicao: FastifyRequest): Date => {
+    const pedido = Number((requisicao.query as { dias?: string }).dias ?? 30);
+    const dias = Number.isInteger(pedido) && pedido >= 1 && pedido <= 365 ? pedido : 30;
+    return new Date(deps.relogio.agora().getTime() - dias * 86_400_000);
+  };
 
   app.get("/painel/metricas", async (requisicao, resposta) => {
     if (autenticado(requisicao) === null) return html(resposta, paginaLogin(), 401);
-    const dias = Number((requisicao.query as { dias?: string }).dias ?? 30);
-    return html(resposta, paginaMetricas(await opcoes.metricas.resumo(inicioDoPeriodo(dias))));
+    return html(resposta, paginaMetricas(await opcoes.metricas.resumo(inicioDoPeriodo(requisicao))));
   });
 
   app.get("/api/metricas", async (requisicao, resposta) => {
     if (autenticado(requisicao) === null) return resposta.status(401).send({ erro: "sem sessão" });
-    const dias = Number((requisicao.query as { dias?: string }).dias ?? 30);
-    return opcoes.metricas.resumo(inicioDoPeriodo(dias));
+    return opcoes.metricas.resumo(inicioDoPeriodo(requisicao));
   });
 
   app.get("/painel/auditoria", async (requisicao, resposta) => {
@@ -271,9 +289,10 @@ export function criarServidor(opcoes: OpcoesServidor): ServidorBalcao {
     return html(resposta, paginaAuditoria(await deps.auditoria.listar(200)));
   });
 
-  return Object.assign(app, {
-    aguardarProcessamento: async (): Promise<void> => {
-      while (emAndamento.size > 0) await Promise.allSettled([...emAndamento]);
-    },
-  });
+  const acesso = { app, autenticado, html };
+  registrarRotasDaLoja(acesso, { deps, precos: opcoes.precos });
+  registrarRotasDoTitular(acesso, { deps, titular: opcoes.titular });
+  registrarRotaDeMetricas(app, opcoes.medidor, env.METRICAS_TOKEN);
+
+  return Object.assign(app, { aguardarProcessamento: () => agrupador.descarregar() });
 }

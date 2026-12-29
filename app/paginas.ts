@@ -11,7 +11,9 @@ const ESTILO = `
 body{margin:0;background:var(--fundo);color:var(--tinta);font:16px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif}
 header{border-bottom:2px solid var(--tinta);padding:16px 24px;display:flex;gap:24px;align-items:center;flex-wrap:wrap}
 header b{font-size:18px}
-nav a{color:var(--acento);text-decoration:none;margin-right:16px}
+a{color:var(--acento)}
+nav{display:flex;flex-wrap:wrap;gap:4px 16px}
+nav a{text-decoration:none;padding:4px 0}
 main{max-width:1000px;margin:0 auto;padding:24px}
 h1{font-size:22px;margin:0 0 16px}
 h2{font-size:16px;margin:28px 0 12px}
@@ -28,14 +30,26 @@ input{font:inherit;padding:8px;border:1px solid var(--linha);background:var(--ca
 .msg{margin:0 0 8px;padding:8px 12px;border-left:3px solid var(--linha);background:var(--cartao)}
 .msg.saida{border-left-color:var(--acento)}
 .vazio{opacity:.6;padding:16px 0}
+.campo small{display:block;margin-top:4px;opacity:.75}
+@media(max-width:640px){
+header,main{padding:16px}
+table{display:block;overflow-x:auto}
+.estoque thead{display:none}
+.estoque,.estoque tbody{display:block}
+.estoque tr{display:grid;grid-template-columns:1fr 1fr auto;gap:8px;align-items:end;padding:12px;border-bottom:1px solid var(--linha)}
+.estoque td{padding:0;border:0}
+.estoque td:first-child{grid-column:1/-1;font-weight:600}
+.estoque td[data-rotulo]::before{content:attr(data-rotulo);display:block;font-size:12px;opacity:.75}
+.estoque button{padding:8px 12px}
+}
 `;
 
-function pagina(titulo: string, corpo: string, navegacao = true): string {
+export function pagina(titulo: string, corpo: string, navegacao = true): string {
   return `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow">
 <title>${escapar(titulo)} - Balcão</title><style>${ESTILO}</style></head><body>
-${navegacao ? `<header><b>Balcão</b><nav><a href="/painel">Conversas</a><a href="/painel/propostas">Propostas</a><a href="/painel/metricas">Métricas</a><a href="/painel/auditoria">Auditoria</a></nav></header>` : ""}
+${navegacao ? `<header><b>Balcão</b><nav><a href="/painel">Conversas</a><a href="/painel/propostas">Propostas</a><a href="/painel/estoque">Estoque</a><a href="/painel/precos">Preços</a><a href="/painel/metricas">Métricas</a><a href="/painel/auditoria">Auditoria</a></nav></header>` : ""}
 <main>${corpo}</main></body></html>`;
 }
 
@@ -105,7 +119,32 @@ export function paginaFila(dados: DadosFila): string {
   return pagina("Conversas", `<h1>Conversas</h1>${interruptor}<h2>Esperando um vendedor</h2>${pendentes}<h2>Todas</h2>${ativas}`);
 }
 
-export function paginaConversa(conversa: ConversaRegistro, mensagens: readonly MensagemRegistro[]): string {
+export function paginaSemPermissao(): string {
+  return pagina("Sem permissão", "<h1>Sem permissão</h1><p>Esta ação é do dono ou do gerente da loja.</p>");
+}
+
+function privacidade(conversa: ConversaRegistro): string {
+  const contato = `<input type="hidden" name="contatoId" value="${escapar(conversa.contatoId)}">
+<input type="hidden" name="conversaId" value="${escapar(conversa.id)}">`;
+  return `<h2>Dados do cliente</h2>
+<form method="post" action="/painel/titular/nome">${contato}
+  <div class="campo"><label>Nome<br><input name="nome" maxlength="120" required value="${escapar(conversa.nomeContato ?? "")}"></label></div>
+  <button type="submit">Corrigir nome</button>
+</form>
+<h2>Pedido do titular (LGPD)</h2>
+<p><a href="/painel/titular/${escapar(conversa.contatoId)}/exportar">Baixar todos os dados deste cliente</a></p>
+<form method="post" action="/painel/titular/anonimizar">${contato}
+  <p>Apaga as mensagens e tira nome e telefone. A proposta fica, sem identificar a pessoa. Não tem volta.</p>
+  <div class="campo"><label>Digite ELIMINAR para confirmar<br><input name="confirmacao" required autocomplete="off"></label></div>
+  <button type="submit" class="perigo">Eliminar dados do cliente</button>
+</form>`;
+}
+
+export function paginaConversa(
+  conversa: ConversaRegistro,
+  mensagens: readonly MensagemRegistro[],
+  gestao = false,
+): string {
   const corpo = mensagens
     .map(
       (m) =>
@@ -124,7 +163,8 @@ export function paginaConversa(conversa: ConversaRegistro, mensagens: readonly M
 <form method="post" action="/painel/devolver"><input type="hidden" name="conversaId" value="${escapar(conversa.id)}">
 <button type="submit">Devolver ao agente</button></form>
 <h2>Mensagens</h2>${corpo || '<p class="vazio">Sem mensagens.</p>'}
-<h2>Anotações</h2>${anotacoes === "" ? '<p class="vazio">Nenhuma.</p>' : `<table>${anotacoes}</table>`}`,
+<h2>Anotações</h2>${anotacoes === "" ? '<p class="vazio">Nenhuma.</p>' : `<table>${anotacoes}</table>`}
+${gestao ? privacidade(conversa) : ""}`,
   );
 }
 
@@ -155,6 +195,7 @@ export function paginaMetricas(m: Metricas): string {
     ["Taxa de contenção", `${m.taxaContencao}%`],
     ["Propostas emitidas", String(m.propostas)],
     ["Bloqueios do auditor", String(m.bloqueiosAuditor)],
+    ["Mensagens que não chegaram ao cliente", String(m.falhasDeEnvio)],
     ["Mediana até o vendedor assumir", espera],
     ["Esperas acima de 60s", String(m.acimaDe60Segundos)],
   ];

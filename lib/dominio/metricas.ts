@@ -9,6 +9,7 @@ export interface EventosDoPeriodo {
   readonly motivos: readonly string[];
   readonly bloqueiosAuditor: number;
   readonly propostas: number;
+  readonly falhasDeEnvio: number;
   /** Segundos entre o escalonamento e o vendedor assumir. */
   readonly esperasSegundos: readonly number[];
 }
@@ -43,6 +44,7 @@ export function calcularMetricas(desde: Date, eventos: EventosDoPeriodo): Metric
     escalonamentos: porMotivo,
     bloqueiosAuditor: eventos.bloqueiosAuditor,
     propostas: eventos.propostas,
+    falhasDeEnvio: eventos.falhasDeEnvio,
     medianaAteHumanoSegundos: mediana(eventos.esperasSegundos),
     acimaDe60Segundos: eventos.esperasSegundos.filter((s) => s > LIMITE_SAC_SEGUNDOS).length,
   };

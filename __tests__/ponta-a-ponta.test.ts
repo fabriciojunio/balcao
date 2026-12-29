@@ -42,9 +42,9 @@ const PRODUTOS: ProdutoEmEstoque[] = [
 let adaptadores: AdaptadoresMemoria;
 let agenteLigado = true;
 
-function deps() {
+function deps(configuracao = config) {
   return montarOrquestrador({
-    config,
+    config: configuracao,
     repositorios: {
       estoque: adaptadores.estoque,
       tabelaTroca: adaptadores.tabelaTroca,
@@ -63,8 +63,8 @@ function deps() {
   });
 }
 
-async function cliente(texto: string, idExterno?: string) {
-  const r = await atender({ telefone: TELEFONE, texto, ...(idExterno === undefined ? {} : { idExterno }) }, deps());
+async function cliente(texto: string, idExterno?: string, configuracao = config) {
+  const r = await atender({ telefone: TELEFONE, texto, ...(idExterno === undefined ? {} : { idExterno }) }, deps(configuracao));
   if (!r.ok) throw new Error(r.error.message);
   return r.value;
 }
@@ -253,10 +253,19 @@ describe("interruptor geral", () => {
 describe("estoque", () => {
   it("bloqueia oferta quando o dado do estoque envelhece", async () => {
     instante = new Date(instante.getTime() + 10 * 60_000);
-    const r = await cliente("tem iPhone 14?");
+    const doArquivo = { ...config, estoque: { ...config.estoque, conector: "arquivo" as const } };
+    const r = await cliente("tem iPhone 14?", undefined, doArquivo);
 
     expect(r.escalou).toBe(true);
     expect(r.motivoEscalonamento).toBe("fora_de_escopo");
+  });
+
+  it("continua vendendo horas depois quando a loja cuida do estoque pelo painel", async () => {
+    instante = new Date(instante.getTime() + 3 * 3_600_000);
+    const r = await cliente("tem iPhone 14?");
+
+    expect(r.escalou).toBe(false);
+    expect(ultimaResposta()).toContain("R$ 3.200,00");
   });
 
   it("não deixa duas conversas fecharem a última unidade", async () => {

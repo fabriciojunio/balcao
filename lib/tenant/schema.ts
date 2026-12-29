@@ -92,10 +92,10 @@ export const trocaSchema = z.object({
 });
 
 export const estoqueSchema = z.object({
-  conector: z.enum(["painel", "arquivo", "api"]).default("painel"),
+  /** "arquivo" é o CSV exportado pelo sistema da loja, com dado que envelhece. */
+  conector: z.enum(["painel", "arquivo"]).default("painel"),
   idade_maxima_dado_segundos: z.number().int().min(30).max(86400).default(300),
   reserva_minutos: z.number().int().min(5).max(1440).default(60),
-  base_url: z.string().url().optional(),
 });
 
 export const escalonamentoSchema = z.object({
@@ -113,6 +113,29 @@ export const escalonamentoSchema = z.object({
     .default(["frustracao", "fora_de_escopo", "falha_auditor", "valor_acima_alcada", "pedido_do_cliente"]),
   max_falhas_auditor: z.number().int().min(1).max(5).default(2),
   max_rodadas_negociacao: z.number().int().min(1).max(10).default(3),
+});
+
+export const retomadaSchema = z
+  .object({
+    ativa: z.boolean().default(false),
+    /** Nome do modelo aprovado na Meta, com um parâmetro: o nome do cliente. */
+    modelo: z.string().default(""),
+    idioma: z.string().default("pt_BR"),
+    apos_horas: z.number().int().min(24).max(720).default(24),
+    intervalo_horas: z.number().int().min(24).max(720).default(72),
+    maximo: z.number().int().min(1).max(2).default(2),
+  })
+  .refine((r) => !r.ativa || r.modelo !== "", {
+    path: ["modelo"],
+    message: "A retomada ativa precisa do nome do modelo aprovado na Meta",
+  });
+
+export const plantaoSchema = z.object({
+  /** Celular avisado quando um cliente espera vendedor. Vazio desliga. */
+  telefone: z.string().regex(/^(\d{12,13})?$/, "Use DDI, DDD e número, só dígitos").default(""),
+  intervalo_minutos: z.number().int().min(0).max(1440).default(5),
+  modelo_aviso: z.string().default(""),
+  idioma: z.string().default("pt_BR"),
 });
 
 export const conformidadeSchema = z.object({
@@ -155,6 +178,8 @@ export const configTenantSchema = z.object({
   troca: trocaSchema,
   estoque: estoqueSchema,
   escalonamento: escalonamentoSchema.prefault({}),
+  plantao: plantaoSchema.prefault({}),
+  retomada: retomadaSchema.prefault({}),
   conformidade: conformidadeSchema,
   textos: textosSchema.prefault({}),
 });

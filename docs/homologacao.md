@@ -83,8 +83,9 @@ Trocar `canal.provedor` para `meta_cloud_api` e reiniciar.
 
 Conforme o que a descoberta encontrou:
 
-- **API**: preencha `estoque.conector: api` e `estoque.base_url`.
-- **Arquivo**: `estoque.conector: arquivo`, com a exportação agendada.
+- **Arquivo**: `estoque.conector: arquivo`, com `npm run estoque:importar` agendado logo depois da
+  exportação. Dado mais velho que `idade_maxima_dado_segundos` manda a conversa para um vendedor,
+  então ajuste esse valor ao intervalo da importação.
 - **Nada**: `estoque.conector: painel`. Os vendedores mantêm o estoque de vitrine no painel, e isso
   precisa estar combinado com a loja antes de começar.
 

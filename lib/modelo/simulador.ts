@@ -129,7 +129,7 @@ function aposFerramenta(retorno: string, ultimaDoCliente: string): Record<string
   if (tem("preco_1")) {
     const linhas = ["Tenho o {{produto_1}} por {{preco_1}}."];
     if (tem("preco_2")) linhas.push("Também tenho o {{produto_2}} por {{preco_2}}.");
-    linhas.push("Qual deles te interessa mais?");
+    linhas.push(tem("preco_2") ? "Qual deles te interessa mais?" : "Quer saber da garantia ou do parcelamento?");
     return responder(linhas.join(" "), "produto_escolhido");
   }
 

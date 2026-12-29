@@ -322,7 +322,7 @@ describe("propostas", () => {
     expect(pendentes[0]?.versaoModelo).toBe("qwen3:14b-q4");
 
     const aprovada = await repos.propostas.aprovar(proposta.id, "usuario-1");
-    expect(aprovada.situacao).toBe("enviada");
+    expect(aprovada?.situacao).toBe("enviada");
     expect(await repos.propostas.listarPendentes(10)).toHaveLength(0);
   });
 
