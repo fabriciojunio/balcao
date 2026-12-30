@@ -1,5 +1,7 @@
 # Balcão
 
+*[Read this in English](README.en.md)*
+
 Atendimento, negociação e avaliação de aparelhos usados no WhatsApp para lojas de celular.
 
 A diferença para os chatbots de prateleira está em uma decisão de arquitetura: **o modelo de
